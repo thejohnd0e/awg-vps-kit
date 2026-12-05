@@ -34,6 +34,11 @@ kv() {
   awk -F= -v k="$2" '{ key=$1; sub(/^[ \t]+/,"",key); sub(/[ \t]+$/,"",key); if (key==k) { sub(/^[^=]*=/,""); print; exit } }' "$1" 2>/dev/null || true
 }
 
+# kv_has <file> <key>: exit 0 if key exists in a key=value file (even with an empty value).
+kv_has() {
+  awk -F= -v k="$2" '{ key=$1; sub(/^[ \t]+/,"",key); sub(/[ \t]+$/,"",key); if (key==k) { found=1; exit } } END { exit !found }' "$1" 2>/dev/null
+}
+
 # prune_backups <path-prefix>: keep the 5 newest "<prefix>*<YYYYmmdd-HHMMSS>" files, by the stamp
 # in the name: cp -p keeps the original's mtime, so mtime says nothing about the age of a backup.
 prune_backups() {
@@ -87,4 +92,5 @@ awg_31_client_defaults() {
   echo "RejectAfterTime=150-180"
   echo "KeepaliveTimeout=5-15"
   echo "MaxHandshakeAttempts=15-20"
+  echo "PersistentKeepalive=25-35"
 }

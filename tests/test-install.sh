@@ -50,14 +50,20 @@ lib_check() (
   mapfile -t h31 < <(awg_h_values 3.1)
   [ "${h31[*]}" = "1 2 3 4" ] || fail "lib: 3.1 H must be 1 2 3 4"
   awg_31_client_defaults | grep -q '^ContentPaddingAddition=10-100$' || fail "lib: 3.1 default CPA missing"
-  [ "$(awg_31_client_defaults | grep -cE '^(I1|ContentPaddingAddition|DisableCookies|RekeyAfterTime|RekeyTimeout|RejectAfterTime|KeepaliveTimeout|MaxHandshakeAttempts)=')" = 8 ] \
-    || fail "lib: 3.1 client defaults must have exactly 8 keys"
+  awg_31_client_defaults | grep -q '^PersistentKeepalive=25-35$' || fail "lib: 3.1 default PersistentKeepalive missing"
+  [ "$(awg_31_client_defaults | grep -cE '^(I1|ContentPaddingAddition|DisableCookies|RekeyAfterTime|RekeyTimeout|RejectAfterTime|KeepaliveTimeout|MaxHandshakeAttempts|PersistentKeepalive)=')" = 9 ] \
+    || fail "lib: 3.1 client defaults must have exactly 9 keys"
   d=$(mktemp -d); f=$d/kvfile
-  printf 'a=1\nI1=<b 0x01>=x\n b =2\n' > "$f"
+  printf 'a=1\nI1=<b 0x01>=x\n b =2\nempty=\n spaced =\n' > "$f"
   [ "$(kv "$f" I1)" = '<b 0x01>=x' ] || fail "lib: kv must keep '=' inside a value"
   [ "$(kv "$f" b)" = 2 ] || fail "lib: kv must tolerate spaces around the key"
   [ -z "$(kv "$f" missing)" ] || fail "lib: kv of a missing key must be empty"
   [ -z "$(kv "$d/nofile" a)" ] || fail "lib: kv of a missing file must be empty"
+  kv_has "$f" a || fail "lib: kv_has must find present key"
+  kv_has "$f" empty || fail "lib: kv_has must find key with empty value"
+  kv_has "$f" spaced || fail "lib: kv_has must find spaced key with empty value"
+  ! kv_has "$f" missing || fail "lib: kv_has must return non-zero for missing key"
+  ! kv_has "$d/nofile" a || fail "lib: kv_has must return non-zero for missing file"
   for n in 1 2 3 4 5 6 7; do : > "$d/bak-2020010$n-000000"; done
   : > "$d/bak-20261108-120000"; : > "$d/other"
   prune_backups "$d/bak-"
@@ -259,11 +265,13 @@ for proto in 1.5 2.0 3.1; do
   case "$proto" in
     1.5)
       has "$cfg" '^I1 = <b 0x'
+      has "$cfg" '^PersistentKeepalive = 25$'
       grep -q '^I1' "$DIR/awg0.conf" && fail "I1 must stay client side"
       grep -Eq '^(S3|S4) ' "$cfg" && fail "1.5 must not have S3/S4" ;;
     2.0)
       has "$DIR/awg0.conf" '^S3 = '; has "$DIR/awg0.conf" '^S4 = '
       has "$cfg" '^S3 = '; has "$cfg" '^S4 = '
+      has "$cfg" '^PersistentKeepalive = 25$'
       grep -Eq '^H[1-4] = [0-9]+-[0-9]+$' "$cfg" || fail "2.0 H1-H4 must be ranges"
       [ "$(grep -cE '^H[1-4] = [0-9]+-[0-9]+$' "$cfg")" = 4 ] || fail "2.0 needs four H ranges"
       grep -E '^H[1-4] =' "$cfg" | awk '{split($3,r,"-"); print r[1]; print r[2]}' | sort -n -c || fail "H ranges overlap or are unordered" ;;
@@ -283,6 +291,7 @@ for proto in 1.5 2.0 3.1; do
       has "$cfg" '^DisableCookies = on$'
       has "$cfg" '^ContentPaddingAddition = 10-100$'
       [ "$(grep -cE '^(RekeyAfterTime|RekeyTimeout|RejectAfterTime|KeepaliveTimeout|MaxHandshakeAttempts) = ' "$cfg")" = 5 ] || fail "3.1: client timers missing"
+      has "$cfg" '^PersistentKeepalive = 25-35$'
       has "$cfg" '^I1 = <b 0x' ;;
   esac
   ok "protocol $proto"
@@ -347,6 +356,17 @@ if out=$(./install.sh --no-service --protocol 3.0 --endpoint 203.0.113.10 --wan-
 fi
 grep -q '1.0, 1.5, 2.0 or 3.1' <<<"$out" || fail "unknown protocol: unexpected message: $out"
 ok "unknown protocol rejected"
+
+# --bin-dir without a matching versions file warns on 3.1 but still installs.
+unverified=$(mktemp -d)
+cp -p "$BIN/amneziawg-go" "$BIN/awg" "$BIN/awg-quick" "$unverified/"
+out=$(./install.sh --no-service --protocol 3.1 --endpoint 203.0.113.10 --wan-if eth0 --bin-dir "$unverified" 2>&1) \
+  || fail "--bin-dir with protocol 3.1 and no versions must still succeed"
+grep -qE 'warning: .*not the reviewed 3\.1 build' <<<"$out" \
+  || fail "missing unverified-engine warning for --bin-dir + 3.1: $out"
+./uninstall.sh --yes >/dev/null
+rm -rf "$unverified"
+ok "--bin-dir + protocol 3.1 warns when engine is unverified"
 
 # A tunnel /24 on top of a network the server is connected to must be refused.
 local_pfx=$(ip -4 -o addr show scope global | awk '{split($4,a,"/"); split(a[1],o,"."); print o[1]"."o[2]"."o[3]; exit}')

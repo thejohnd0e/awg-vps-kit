@@ -306,6 +306,15 @@ case_protocol() {
   SYSTEMCTL_ACTIVE=1 SYSTEMCTL_LOG=$log "$ROOT/awg-client" protocol 3.1 >/dev/null
   [ "$(grep -cE '^ContentPaddingAddition[[:space:]]*=' "$DIR/protocol")" = 1 ] || fail "a spaced CPA line must not gain a duplicate default"
   grep -q '^ContentPaddingAddition =50-90$' "$DIR/protocol" || fail "a spaced CPA line must keep its value"
+  # an explicitly empty key (Key=) must be treated as present, not duplicated with a default
+  printf 'protocol=3.1\nDisableCookies=\n' > "$DIR/protocol"
+  SYSTEMCTL_ACTIVE=1 SYSTEMCTL_LOG=$log "$ROOT/awg-client" protocol 2.0 >/dev/null
+  SYSTEMCTL_ACTIVE=1 SYSTEMCTL_LOG=$log "$ROOT/awg-client" protocol 3.1 >/dev/null
+  [ "$(grep -cE '^DisableCookies[[:space:]]*=' "$DIR/protocol")" = 1 ] || fail "an empty DisableCookies= line must not gain a duplicate default"
+  grep -q '^DisableCookies=$' "$DIR/protocol" || fail "an empty DisableCookies= line must stay empty"
+  out=$("$ROOT/awg-client" show erin)
+  if grep -q '^DisableCookies ' <<<"$out"; then fail "empty DisableCookies= must omit DisableCookies from client config"; fi
+  grep -q '^PersistentKeepalive = 25-35$' <<<"$out" || fail "3.1 client config must use PersistentKeepalive = 25-35"
   # 3.1 -> 1.0 removes every 3.x key; the equal S1/S2 survive the downgrade
   s=$(awk '$1=="S1"{print $3}' "$CONF")   # re-captured: every switch to 3.1 regenerates S
   SYSTEMCTL_ACTIVE=1 SYSTEMCTL_LOG=$log "$ROOT/awg-client" protocol 1.0 >/dev/null

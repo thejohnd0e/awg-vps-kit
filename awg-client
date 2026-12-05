@@ -114,6 +114,15 @@ client_mtu() {  # MTU for client configs: $DIR/client-mtu, else 1420 (also on 3.
   if [ -n "$m" ]; then echo "$m"; return 0; fi
   echo 1420
 }
+client_keepalive() {  # PersistentKeepalive for [Peer]: 25-35 (overridable in $DIR/protocol) on 3.1, else 25
+  local v
+  if [ "$(kv "$DIR/protocol" protocol)" = 3.1 ]; then
+    v=$(kv "$DIR/protocol" PersistentKeepalive)
+    echo "${v:-25-35}"
+  else
+    echo 25
+  fi
+}
 client_dns() {  # DNS servers for client configs: $DIR/client-dns, default 1.1.1.1
   local d; d=$(cat "$DIR/client-dns" 2>/dev/null || true); echo "${d:-1.1.1.1}"
 }
@@ -181,7 +190,7 @@ PublicKey = $(cat "$DIR/srv.pub")
 PresharedKey = $psk
 Endpoint = $(format_endpoint "$(cat "$DIR/endpoint")" "$(iface_val ListenPort)")
 AllowedIPs = 0.0.0.0/0
-PersistentKeepalive = 25
+PersistentKeepalive = $(client_keepalive)
 EOF
 }
 # Server fields of a protocol version, same generators as install.sh. 3.1 (target or current)
@@ -366,14 +375,14 @@ make_protocol_file() {  # make_protocol_file <version> <source> <dest>: keep eve
     esac
   done < "$src"
   [ "$seen" = 1 ] || printf 'protocol=%s\n' "$ver" >> "$dst"
-  if [ "$ver" = 1.5 ] && ! grep -q '^I1=' "$dst"; then
+  if [ "$ver" = 1.5 ] && ! kv_has "$dst" I1; then
     echo "I1=$AWG_I1_DEFAULT" >> "$dst"
   fi
   if [ "$ver" = 3.1 ]; then
     while IFS= read -r line; do
       [ -n "$line" ] || continue
       key=${line%%=*}
-      [ -n "$(kv "$dst" "$key")" ] || printf '%s\n' "$line" >> "$dst"
+      kv_has "$dst" "$key" || printf '%s\n' "$line" >> "$dst"
     done < <(awg_31_client_defaults)
   fi
 }
@@ -557,7 +566,7 @@ case "$cmd" in
       echo "tunnel is not running as a service: restart it to apply"
     fi
     if [ "$name" = 3.1 ]; then
-      echo "every client needs AWG 3.1 support (Amnezia VPN >= 5.0.1.5); container bridges like AmneziaWG-to-Proxy do not (see README)"
+      echo "every client needs AWG 3.1 support (Amnezia VPN >= 5.0.1.5, or a 3.1-capable AmneziaWG-to-Proxy image; see README)"
     fi
     echo "New configs: awg-client show <name> for:"
     list_names | sed 's/^/  /'
