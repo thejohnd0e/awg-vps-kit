@@ -61,7 +61,7 @@ if [ "$found" = 0 ] && command -v pgrep >/dev/null && pgrep -f "amneziawg-go $IF
 if [ "$found" = 0 ]; then echo "AWG VPS Kit is not installed here: nothing to remove."; exit 0; fi
 
 echo "This will stop awg-quick@$IF and remove:"
-echo "  - systemd unit, /etc/sysctl.d/99-awg.conf, nftables table awg_nat, ufw rules (if any)"
+echo "  - systemd unit, /etc/sysctl.d/99-awg.conf, nftables tables awg_nat and awg_block_ru, ufw rules (if any)"
 echo "  - /usr/local/bin/{amneziawg-go,awg,awg-quick,awg-client}, /usr/local/lib/awg-vps-kit, /opt/amneziawg and /opt/awg-vps-kit"
 if [ "$KEEP" = 1 ]; then echo "  (keeping /etc/amnezia: keys and clients)"; else echo "  - /etc/amnezia (server keys and ALL client configs)"; fi
 if [ "$YES" = 0 ]; then
@@ -89,6 +89,7 @@ if command -v ip >/dev/null; then ip link delete "$IF" 2>/dev/null || true; fi
 rm -f "/var/run/amneziawg/$IF.sock"
 if command -v nft >/dev/null; then
   nft delete table ip awg_nat 2>/dev/null || true
+  nft delete table ip awg_block_ru 2>/dev/null || true
   nft delete table inet block_ping 2>/dev/null || true
 fi
 

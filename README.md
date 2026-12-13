@@ -104,6 +104,7 @@ before anything is installed: the port must be 1-65535 and every subnet octet 0-
 | `--build-only DIR` | | only build the binaries into `DIR` and exit |
 | `--protocol 1.0\|1.5\|2.0\|3.1` | `1.0` (asked in a terminal) | AmneziaWG protocol version, see below |
 | `--first-client NAME` | none | create a client at the end and print its config |
+| `--block-ru` | off | refuse Russian addresses for all clients, see "Refusing Russian addresses" |
 | `--no-service` | | write files only (no systemd, sysctl, firewall), for testing |
 | `--allow-outdated` | | install even if this git checkout is behind upstream (by default it stops and asks for `git pull`) |
 
@@ -155,6 +156,7 @@ security group, open UDP 443 there yourself.
 | Pinned upstream commits | `upstream.lock` (same directory; checked by `awg-client protocol 3.1` and refreshed by `update.sh`) |
 | Clients | `clients/<name>.{conf,key,pub,psk}` |
 | NAT rules | `nat-up.nft` |
+| `block-ru` state and rules | `block-ru`, `block-ru.nft` (the second one only while it is on) |
 | Service | `awg-quick@awg0` (unit in `/etc/systemd/system/awg-quick@.service`) |
 | Watchdog | `awg-watchdog.timer` / `.service` (script `/usr/local/bin/awg-watchdog`) |
 | Binaries | `/usr/local/bin/{amneziawg-go,awg,awg-quick,awg-client}` |
@@ -178,6 +180,7 @@ awg-client protocol 2.0     # switch the server to AmneziaWG 1.0 / 1.5 / 2.0 / 3
 awg-client mtu 1420         # MTU written into client configs (without an argument: show it; default 1420 on every protocol)
 awg-client endpoint 203.0.113.5  # server address written into client configs, after the server IP changed (without an argument: show it; IPv4, IPv6 or DNS name; no restart)
 awg-client dns 9.9.9.9      # DNS servers written into client configs (up to 3 IPv4; `default` = 1.1.1.1)
+awg-client block-ru on|off|status   # refuse Russian addresses (off by default), see below
 ```
 
 - Name: letters, digits, `_`, `-`, up to 32 characters.
@@ -251,6 +254,37 @@ block-ping off                 # remove it completely
 - Only echo requests are dropped; other ICMP (errors, path MTU, neighbour discovery) stays.
 - Ping-based monitoring of the server will report it as down. It is off by default.
 - Without the kit: `curl -fsSL https://raw.githubusercontent.com/thejohnd0e/awg-vps-kit/master/block-ping | bash -s -- on`
+
+## Refusing Russian addresses: `block-ru`
+
+Apps on a device without split tunneling connect to Russian sites through the server and show them its
+address, which may then be blocked. `block-ru` makes the server refuse such connections. It is off by default.
+
+```bash
+awg-client block-ru on
+awg-client block-ru status                        # on/off, refused packets, exceptions; exit 1 if the rules are not loaded
+awg-client block-ru allow-ip 203.0.113.0/24       # exception: this address or network
+awg-client block-ru allow-client phone            # exception: everything for this client
+awg-client block-ru remove-ip 203.0.113.0/24
+awg-client block-ru remove-client phone
+awg-client block-ru off                           # the exceptions are kept for the next "on"
+./install.sh --block-ru                           # do it right at install time
+```
+
+- **It works by IPv4 address only.** The server forwards packets and does not see site names, so a Russian site
+  hosted abroad (or behind a foreign CDN) still opens, and a foreign site hosted in Russia does not. The same
+  option of xray-vps-kit and hysteria-vps-kit also checks names.
+- The list (`geodata/ru-ipv4.txt`, about 13000 networks) is the Russian part of the v2fly GeoIP list plus the
+  network of Qrator (a DDoS protection service used by many Russian sites). It changes only with a kit update.
+- A change applies at once and does not restart the tunnel; connections that are already open to a Russian
+  address are cut. The rules are in their own nftables table, `ip awg_block_ru`. The first `on` adds a `PostUp`
+  and a `PostDown` line to `awg0.conf`, so they come back after a restart. If they ever fail to load, the tunnel
+  still starts and `status` says so.
+- A blocked site fails at once with a connection error; the server cannot show a page of its own. While the
+  block is on, `add` and `show` print a short text for the user (Russian and English) on stderr.
+- A router or a proxy container that sends **all** its traffic through this server loses Russian sites for
+  everything behind it: route Russia directly there, or add it with `allow-client`.
+- Do not use a Russian DNS server (`awg-client dns`) together with the block: names would stop resolving.
 
 ## Service and diagnostics
 
@@ -333,7 +367,7 @@ curl -fsSL https://raw.githubusercontent.com/thejohnd0e/awg-vps-kit/master/unins
 It asks for confirmation. Add `-s -- --keep-config` after `bash` to keep `/etc/amnezia` (keys,
 clients) for a reinstall, or `-s -- --yes` to skip the question.
 
-Removes the service, watchdog timer, `block-ping` (table, unit and files), nftables table, ufw rules,
+Removes the service, watchdog timer, `block-ping` (table, unit and files), nftables tables, ufw rules,
 sysctl file, binaries, `/etc/amnezia` and the kit clone in `/opt/awg-vps-kit`. Installed apt packages
 are left in place. `--keep-config` keeps `/etc/amnezia`, including `clients/`, `protocol` and any
 unfinished `transactions/` directory; a later reinstall still refuses to overwrite an existing
@@ -378,4 +412,5 @@ run on a Linux host. CI also runs `tests/test-install.sh` in Debian and Ubuntu c
 
 ## License
 
-MIT, see `LICENSE`.
+MIT, see `LICENSE`. Exception: `geodata/ru-ipv4.txt` is derived from [v2fly/geoip](https://github.com/v2fly/geoip)
+(CC-BY-SA-4.0) and contains [IP Geolocation by DB-IP](https://db-ip.com) data (CC-BY-4.0).

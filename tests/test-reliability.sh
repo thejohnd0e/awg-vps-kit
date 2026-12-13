@@ -7,7 +7,7 @@
 #   AWG_TEST_ALLOW_DESTRUCTIVE=1 tests/test-reliability.sh BIN_DIR [CASE]
 #
 # BIN_DIR holds amneziawg-go, awg, awg-quick built by `install.sh --build-only`.
-# CASE: cli | peers | protocol | update | lock | bootstrap | cleanup | watchdog | mss | pins | all
+# CASE: cli | peers | protocol | update | lock | bootstrap | cleanup | watchdog | mss | blockru | pins | all
 # shellcheck disable=SC2119  # fresh_install passes extra options only when a case needs them
 set -euo pipefail
 
@@ -793,13 +793,128 @@ case_pins() {
   ok "pins: installed vs pinned vs HEAD, --upstream-head, invalid lock, pin moved by a kit update"
 }
 
+case_blockru() {
+  echo "# blockru"
+  apt-get install -y -qq iproute2 netcat-openbsd >/dev/null 2>&1 || { echo "skip: blockru (iproute2/netcat-openbsd are not installable)"; return 0; }
+  if ! ip netns add awgru-probe 2>/dev/null; then echo "skip: blockru (cannot create network namespaces here)"; return 0; fi
+  ip netns del awgru-probe
+  local n i out rc rules=$DIR/block-ru.nft state=$DIR/block-ru list=/usr/local/lib/awg-vps-kit/ru-ipv4.txt
+  fresh_install
+  stub_awg
+  ru_cleanup() { for n in awgc awgr awgs; do ip netns pids "$n" 2>/dev/null | xargs -r kill 2>/dev/null || true; ip netns del "$n" 2>/dev/null || true; done; }
+  ru_cleanup; trap ru_cleanup RETURN
+  for n in awgc awgr awgs; do ip netns add "$n"; ip -n "$n" link set lo up; done
+  # clients .2 and .3 (awgc) -- awg0 (awgr, the server) -- eth0 -- sites: 198.51.100.2 and two Russian addresses (awgs)
+  ip link add cl0 netns awgc type veth peer name awg0 netns awgr
+  ip link add sv0 netns awgs type veth peer name eth0 netns awgr
+  ip -n awgc addr add 10.79.0.2/24 dev cl0; ip -n awgc addr add 10.79.0.3/24 dev cl0; ip -n awgc link set cl0 up
+  ip -n awgr addr add 10.79.0.1/24 dev awg0; ip -n awgr link set awg0 up
+  ip -n awgr addr add 198.51.100.1/24 dev eth0; ip -n awgr link set eth0 up
+  ip -n awgs addr add 198.51.100.2/24 dev sv0; ip -n awgs link set sv0 up
+  for i in 77.88.8.8 178.248.237.68; do ip -n awgs addr add "$i/32" dev lo; ip -n awgr route add "$i/32" via 198.51.100.2; done
+  ip -n awgc route add default via 10.79.0.1
+  ip netns exec awgr sh -c 'echo 1 > /proc/sys/net/ipv4/ip_forward'
+  ip netns exec awgs nc -lk 0.0.0.0 9201 >/dev/null 2>&1 &
+  ip netns exec awgr nft -f "$DIR/nat-up.nft"
+  sleep 0.5
+  srv() { ip netns exec awgr "$ROOT/awg-client" "$@"; }
+  reach() { ip netns exec awgc timeout 5 nc -z -w 3 -s "$1" "$2" 9201 >/dev/null 2>&1; }   # reach <client ip> <site>
+
+  srv add alice >/dev/null 2>&1; srv add bob >/dev/null 2>&1   # .2 and .3
+  srv block-ru status | grep -qx 'block-ru: off' || fail "block-ru must be off by default"
+  [ ! -e "$state" ] || fail "nothing may be written while block-ru was never used"
+  for i in 198.51.100.2 77.88.8.8 178.248.237.68; do reach 10.79.0.2 "$i" || fail "$i must be reachable before block-ru"; done
+
+  # --- on
+  cp -p "$CONF" /tmp/awg-ru-conf.before
+  srv block-ru on >/dev/null || fail "block-ru on failed"
+  srv block-ru on >/dev/null || fail "block-ru on must be repeatable"
+  [ "$(grep -c 'block-ru.nft' "$CONF")" = 1 ] || fail "the PostUp line must be added exactly once"
+  grep -v 'block-ru.nft\|awg_block_ru' "$CONF" | cmp -s - /tmp/awg-ru-conf.before || fail "block-ru may only add its own lines to awg0.conf"
+  [ "$(stat -c %a "$CONF")" = 600 ] || fail "awg0.conf must stay mode 600"
+  ! grep -q maxseg "$rules" || fail "no MSS clamp rules anywhere"
+  out=$(srv block-ru status); grep -q '^block-ru: on (1[0-9]* Russian networks)$' <<<"$out" || fail "status must report on: $out"
+  reach 10.79.0.2 198.51.100.2 || fail "a foreign address must stay reachable"
+  for i in 77.88.8.8 178.248.237.68; do ! reach 10.79.0.2 "$i" || fail "$i must be refused"; done
+  # refused at once, not a timeout
+  set +e; out=$(ip netns exec awgc timeout 2 bash -c 'exec 3<>/dev/tcp/77.88.8.8/9201' 2>&1); rc=$?; set -e
+  { [ "$rc" != 124 ] && grep -qi refused <<<"$out"; } || fail "TCP must get a reset (rc $rc: $out)"
+  out=$(srv block-ru status); grep -q '^refused packets: [1-9]' <<<"$out" || fail "status must count refusals: $out"
+  ip netns exec awgr timeout 5 nc -z -w 3 77.88.8.8 9201 || fail "the server itself must not be restricted"
+
+  # --- the text for the user, on stderr only
+  out=$(srv show alice 2>&1 >/dev/null); grep -q 'block-ru is on' <<<"$out" || fail "show must print the text for the user"
+  out=$(srv show alice 2>/dev/null); ! grep -q 'block-ru' <<<"$out" || fail "the text must not be on stdout"
+
+  # --- exceptions
+  srv block-ru allow-client bob >/dev/null
+  reach 10.79.0.3 77.88.8.8 || fail "an excepted client must reach everything"
+  ! reach 10.79.0.2 77.88.8.8 || fail "other clients must stay restricted"
+  out=$(srv show bob 2>&1); ! grep -q 'block-ru is on' <<<"$out" || fail "no text for an excepted client"
+  srv block-ru allow-ip 77.88.8.9/24 >/dev/null
+  grep -qx 'net=77.88.8.0/24' "$state" || fail "host bits must be dropped"
+  srv block-ru allow-ip 77.88.8.8 >/dev/null || fail "overlapping exceptions must load"
+  reach 10.79.0.2 77.88.8.8 || fail "an excepted address must be reachable"
+  ! reach 10.79.0.2 178.248.237.68 || fail "an address exception must not open others"
+  srv block-ru remove-ip 77.88.8.0/24 >/dev/null; srv block-ru remove-ip 77.88.8.8 >/dev/null
+  ! reach 10.79.0.2 77.88.8.8 || fail "a removed address exception must close again"
+  cp -p "$state" /tmp/awg-ru-state
+  for i in 'allow-ip 300.1.1.1' 'allow-ip 1.2.3.4/0' 'allow-ip 1.2.3.4/33' 'allow-ip example.ru' 'allow-ip' 'allow-client nobody' 'allow-client' 'remove-client alice' 'remove-ip 9.9.9.9' 'on now' 'maybe'; do
+    # shellcheck disable=SC2086  # two words on purpose
+    if srv block-ru $i >/dev/null 2>&1; then fail "block-ru $i must be rejected"; fi
+  done
+  assert_same "$state" /tmp/awg-ru-state "a rejected command must not change the state"
+
+  # --- rename and remove keep the exceptions right
+  srv rename bob carol >/dev/null
+  grep -qx 'client=carol' "$state" || fail "rename must move the exception"
+  srv remove carol >/dev/null
+  ! grep -q 'client=' "$state" || fail "remove must drop the exception"
+  srv add dave >/dev/null 2>&1   # gets the free address .3
+  ! reach 10.79.0.3 77.88.8.8 || fail "a new client must not inherit the exception of a removed one"
+
+  # --- a failure changes nothing
+  mv "$list" "$list.away"
+  if srv block-ru allow-ip 9.9.9.9 >/dev/null 2>&1; then fail "a missing network list must be an error"; fi
+  assert_same "$state" /dev/stdin "a failed change must keep the state" <<<"enabled=on"
+  ! reach 10.79.0.2 77.88.8.8 || fail "a failed change must keep the loaded rules"
+  mv "$list.away" "$list"
+
+  # --- the rules file alone restores the block (what PostUp does after a restart)
+  ip netns exec awgr nft delete table ip awg_block_ru
+  if out=$(srv block-ru status); then fail "status must fail when the rules are gone: $out"; fi
+  grep '^PostUp = .*block-ru' "$CONF" | sed 's/^PostUp = //' > /tmp/awg-ru-postup
+  ip netns exec awgr bash /tmp/awg-ru-postup
+  ! reach 10.79.0.2 77.88.8.8 || fail "PostUp must load the rules"
+
+  # --- a kit update rebuilds the rules from the new list
+  stub_git_version
+  sed -i '/^77\.88\./d' "$list"; : > "$rules"
+  ip netns exec awgr "$ROOT/update.sh" --skip-kit >/dev/null 2>&1 || fail "update.sh failed"
+  assert_same "$list" "$ROOT/geodata/ru-ipv4.txt" "update.sh must refresh the network list"
+  grep -q '^table ip awg_block_ru' "$rules" || fail "update.sh must rebuild the rules"
+  stub_awg
+  ! reach 10.79.0.2 77.88.8.8 || fail "the block must work after an update"
+
+  # --- off: open again, exceptions kept, PostUp does nothing
+  srv block-ru allow-client alice >/dev/null
+  srv block-ru off >/dev/null
+  for i in 10.79.0.2 10.79.0.3; do reach "$i" 77.88.8.8 || fail "off must open Russian addresses ($i)"; done
+  assert_missing "$rules" "off must remove the rules file"
+  ip netns exec awgr bash /tmp/awg-ru-postup || fail "PostUp must succeed while block-ru is off"
+  grep -qx 'client=alice' "$state" || fail "off must keep the exceptions"
+  out=$(srv show dave 2>&1); ! grep -q 'block-ru is on' <<<"$out" || fail "no text while block-ru is off"
+  rm -f /tmp/awg-ru-*
+  ok "blockru: refusal, exceptions, rename/remove, failure, restart, update, off"
+}
+
 if [ "$CASE" = all ]; then
-  for c in cli bootstrap cleanup lock peers protocol update watchdog mss pins; do
+  for c in cli bootstrap cleanup lock peers protocol update watchdog mss blockru pins; do
     "case_$c"
   done
 else
   case "$CASE" in
-    cli|bootstrap|cleanup|lock|peers|protocol|update|watchdog|mss|pins) "case_$CASE" ;;
+    cli|bootstrap|cleanup|lock|peers|protocol|update|watchdog|mss|blockru|pins) "case_$CASE" ;;
     *) echo "unknown case: $CASE" >&2; exit 2 ;;
   esac
 fi

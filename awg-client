@@ -6,6 +6,7 @@ IF=awg0
 CONF=$DIR/$IF.conf
 CL=$DIR/clients
 TXN_ROOT=$DIR/transactions
+RU_LIST=/usr/local/lib/awg-vps-kit/ru-ipv4.txt
 
 
 # Shared helpers (die, kv, take_lock, prune_backups, obfuscation values): the lib/ next to this
@@ -33,6 +34,9 @@ Usage:
   awg-client mtu [1280-1500]          show or set the MTU written into client configs (default 1420; never 1280 by default: sites flag it as a VPN)
   awg-client dns [ADDR[,ADDR]|default]  show or set the DNS servers written into client configs (default 1.1.1.1)
   awg-client endpoint [ADDR]          show or set the server address written into client configs (after the server IP changed)
+  awg-client block-ru on|off|status   refuse Russian addresses for all clients (off by default)
+  awg-client block-ru allow-client|remove-client <name>     exception: everything for this client
+  awg-client block-ru allow-ip|remove-ip <ADDR[/LEN]>       exception: this address or network
   awg-client help            this help
 
 Notes:
@@ -62,6 +66,9 @@ Notes:
     peer stay as they are, so the device keeps working and needs no new config.
   - `export` writes every client config, in the current format, to one .tar.gz (default
     ./awg-clients-<host>-<time>.tar.gz, mode 600, never overwrites). The archive holds private keys.
+  - `block-ru` works by IPv4 address (the server sees packets, not site names): a Russian site hosted
+    abroad still opens. Changes apply at once, without a restart; `off` keeps the exceptions.
+    While it is on, `add` and `show` print a short text for the user on stderr.
   - If a peer operation was interrupted, /etc/amnezia/amneziawg/transactions/peer.* stays
     behind and further changes are refused: check awg0.conf, then remove that directory.
   - Details: /etc/amnezia/amneziawg/README.md
@@ -217,8 +224,82 @@ protocol_fields() {  # protocol_fields <target> [<cur>]
   fi
   while IFS= read -r h; do echo "H$i = $h"; i=$((i+1)); done < <(awg_h_values "$target")
 }
-peer_ip() {  # tunnel address of the peer commented "# <name>"
-  awk -v n="# $1" '/^\[Peer\]/{p=1;m=0;next} p&&$0==n{m=1} p&&m&&/^AllowedIPs/{sub(/\/32.*/,"",$3);print $3;exit}' "$CONF"
+peer_ip() { peer_addr "$CONF" "$1"; }  # tunnel address of the peer commented "# <name>"
+
+# ------------------------------------------------------------- block-ru (rules: lib/common.sh)
+normalize_net() {  # normalize_net <a.b.c.d[/len]>: the network without host bits, or return 1
+  local re='^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})(/([0-9]{1,2}))?$' o n=0 len
+  [[ "$1" =~ $re ]] || return 1
+  len=${BASH_REMATCH[6]:-32}; len=$((10#$len))
+  if [ "$len" -lt 1 ] || [ "$len" -gt 32 ]; then return 1; fi
+  for o in "${BASH_REMATCH[@]:1:4}"; do
+    [ "$((10#$o))" -le 255 ] || return 1
+    n=$(( (n << 8) | 10#$o ))
+  done
+  n=$(( n & (0xffffffff << (32 - len)) & 0xffffffff ))
+  printf '%d.%d.%d.%d' $((n >> 24)) $((n >> 16 & 255)) $((n >> 8 & 255)) $((n & 255))
+  [ "$len" = 32 ] || printf '/%d' "$len"
+  echo
+}
+block_ru_hook() {  # load the rules together with the tunnel: PostUp/PostDown lines in awg0.conf, added once
+  local new=$CONF.block-ru.new
+  ! grep -q '^PostUp = .*block-ru\.nft' "$CONF" || return 0
+  if ! awk -v f="$DIR/block-ru.nft" '
+    { print }
+    /^\[Peer\]/ { p = 1 }
+    !p && !n && /^PostUp = / { n++
+      print "PostUp = [ ! -f " f " ] || nft -f " f " || echo \"awg-vps-kit: the block-ru rules did not load\" >&2"
+      print "PostDown = nft delete table ip awg_block_ru 2>/dev/null || true" }
+    END { exit (n == 1 ? 0 : 1) }' "$CONF" > "$new"; then
+    rm -f "$new"; die "cannot add the block-ru lines to $CONF: no PostUp line in [Interface] (hand-edited config?)"
+  fi
+  chmod 600 "$new"
+  mv -f "$new" "$CONF" || die "cannot write $CONF"
+}
+block_ru_save() {  # block_ru_save < new state: apply it, then keep it; on failure the old state stays
+  local new=$DIR/block-ru.new
+  cat > "$new"
+  block_ru_apply "$DIR" "$IF" "$RU_LIST" "$new" || { rm -f "$new"; die "the block-ru rules were not applied; nothing changed"; }
+  mv -f "$new" "$DIR/block-ru"
+}
+block_ru_state() {  # the saved state, or the default
+  if [ -f "$DIR/block-ru" ]; then cat "$DIR/block-ru"; else echo "enabled=off"; fi
+}
+block_ru_rename() {  # block_ru_rename <old> [<new>]: keep the client exceptions in step with rename and remove
+  block_ru_values "$DIR/block-ru" client | grep -qxF "$1" || return 0
+  block_ru_state | awk -v o="client=$1" -v n="${2:-}" '$0 == o { if (n != "") print "client=" n; next } { print }' | block_ru_save
+}
+block_ru_status() {
+  local v ex=0
+  if ! block_ru_enabled "$DIR"; then echo "block-ru: off"
+  elif nft list chain ip awg_block_ru forward >/dev/null 2>&1; then
+    echo "block-ru: on ($(grep -c '^[0-9]' "$RU_LIST") Russian networks)"
+    echo "refused packets: $(nft list chain ip awg_block_ru forward | awk '{ for (i = 1; i < NF; i++) if ($i == "packets") s += $(i+1) } END { print s + 0 }')"
+  elif nft list table ip awg_nat >/dev/null 2>&1; then
+    echo "block-ru: on, but the rules are NOT loaded; run: awg-client block-ru on"
+    ex=1
+  else
+    echo "block-ru: on (the tunnel is not running)"
+  fi
+  while IFS= read -r v; do echo "  exception, client:  $v ($(peer_ip "$v"))"; done < <(block_ru_values "$DIR/block-ru" client)
+  while IFS= read -r v; do echo "  exception, address: $v"; done < <(block_ru_values "$DIR/block-ru" net)
+  return "$ex"
+}
+block_ru_note() {  # block_ru_note <name>: what to tell the user of this config
+  block_ru_enabled "$DIR" || return 0
+  ! block_ru_values "$DIR/block-ru" client | grep -qxF "$1" || return 0
+  cat >&2 <<'EOF'
+
+Send this to the user together with the config (block-ru is on):
+
+  Российские сайты и приложения через этот VPN не открываются. Это сделано специально,
+  чтобы сервер не заблокировали. Отключайте VPN на время работы с банком, Госуслугами и
+  магазинами или исключите эти приложения из VPN в настройках (раздельное туннелирование).
+
+  Russian sites and apps do not open through this VPN. This is intentional: it protects the
+  server from being blocked. Turn the VPN off while using Russian banks, state services and
+  shops, or exclude those apps from the VPN in its settings (split tunneling).
+EOF
 }
 
 # ------------------------------------------------------------- peer transactions
@@ -388,6 +469,32 @@ make_protocol_file() {  # make_protocol_file <version> <source> <dest>: keep eve
 }
 
 case "$cmd" in
+  block-ru)
+    val=${3:-}
+    case "$name" in
+      ''|status) require_conf; block_ru_status; exit ;;
+      on|off) [ $# -eq 2 ] || die "usage: awg-client block-ru $name" ;;
+      allow-client|remove-client) valid "$val"; key=client ;;
+      allow-ip|remove-ip) val=$(normalize_net "$val") || die "give an IPv4 address or network, e.g. 203.0.113.7 or 203.0.113.0/24"; key=net ;;
+      *) die "usage: awg-client block-ru on|off|status|allow-client|remove-client|allow-ip|remove-ip (see: awg-client help)" ;;
+    esac
+    take_lock
+    require_conf
+    ensure_dirs
+    case "$name" in
+      on|off)
+        if [ "$name" = on ]; then pending_txn; block_ru_hook; fi
+        { echo "enabled=$name"; block_ru_state | grep -v '^enabled=' || true; } | block_ru_save ;;
+      allow-*)
+        if [ "$key" = client ] && [ -z "$(peer_ip "$val")" ]; then die "no such client: $val (see: awg-client list)"; fi
+        if block_ru_values "$DIR/block-ru" "$key" | grep -qxF "$val"; then echo "already an exception: $val"; exit 0; fi
+        { block_ru_state; echo "$key=$val"; } | block_ru_save ;;
+      remove-*)
+        block_ru_values "$DIR/block-ru" "$key" | grep -qxF "$val" || die "not an exception: $val (see: awg-client block-ru status)"
+        block_ru_state | { grep -vxF "$key=$val" || true; } | block_ru_save ;;
+    esac
+    block_ru_status
+    exit 0 ;;
   list)
     case "$name" in
       '') verbose=0 ;;
@@ -441,6 +548,7 @@ case "$cmd" in
       [ ! -e "$CL/$old.$ext" ] || mv -f "$CL/$old.$ext" "$CL/$new.$ext" || fail_txn "cannot rename $CL/$old.$ext"
     done
     end_txn
+    block_ru_rename "$old" "$new"
     echo "renamed $old -> $new (address $ip, keys and the running peer are unchanged: the device keeps working)"
     exit 0 ;;
   export)
@@ -479,6 +587,7 @@ case "$cmd" in
     gen_conf "$name" "$ip" "$(cat "$CL/$name.key")" "$(cat "$CL/$name.psk")" > "$tmp"
     mv -f "$tmp" "$CL/$name.conf"
     print_conf "$name"
+    block_ru_note "$name"
     exit 0 ;;
   protocol)
     cur=$(kv "$DIR/protocol" protocol); cur=${cur:-1.0}
@@ -633,6 +742,7 @@ case "$cmd" in
     PHASE=2
     rm -f "$CL/$name".* "$DIR/$name".{key,pub,psk,conf} || fail_txn "cannot delete files of $name"
     end_txn
+    block_ru_rename "$name"   # the next client may get this address: it must not inherit the exception
     echo "removed $name"
     exit 0 ;;
   add) ;;
@@ -689,3 +799,4 @@ end_txn
 
 echo "# client $name -> $ip (saved: $CL/$name.conf)"
 print_conf "$name"
+block_ru_note "$name"

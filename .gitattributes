@@ -8,3 +8,4 @@ block-ping text eol=lf
 *.md text eol=lf
 awg-quick@.service text eol=lf
 upstream.lock text eol=lf
+geodata/ru-ipv4.txt text eol=lf linguist-generated

@@ -107,6 +107,7 @@ refresh_scripts() {
   apply_migrations
   install -d -m 755 "$LIB_DIR"
   install -m 644 "$HERE/lib/common.sh" "$LIB_DIR/common.sh"   # before awg-client, which sources it
+  install -m 644 "$HERE/geodata/ru-ipv4.txt" "$LIB_DIR/ru-ipv4.txt"
   install -m 755 "$HERE/awg-client" /usr/local/bin/awg-client
   install -m 755 "$HERE/awg-watchdog" /usr/local/bin/awg-watchdog
   install -m 755 "$HERE/block-ping" /usr/local/bin/block-ping
@@ -125,6 +126,14 @@ refresh_scripts() {
     systemctl daemon-reload 2>/dev/null || true
     systemctl enable --now awg-watchdog.timer >/dev/null 2>&1 || true
   fi
+  refresh_block_ru
+}
+
+# block-ru, when it is on: rebuild its rules from the installed network list (no restart needed)
+refresh_block_ru() {
+  block_ru_enabled "$DIR" || return 0
+  block_ru_apply "$DIR" "$IF" "$LIB_DIR/ru-ipv4.txt" \
+    || echo "warning: the block-ru rules were not rebuilt; the previous ones stay in place" >&2
 }
 
 # Server config migrations for installations created by older kits. Idempotent and
@@ -266,7 +275,7 @@ managed_files() {
   printf '%s\n' /usr/local/bin/amneziawg-go /usr/local/bin/awg /usr/local/bin/awg-quick \
     /usr/local/bin/awg-client /usr/local/bin/awg-watchdog /usr/local/bin/block-ping \
     /etc/systemd/system/awg-watchdog.service /etc/systemd/system/awg-watchdog.timer "$TUNNEL_UNIT" \
-    "$LIB_DIR/common.sh" "$DIR/versions" "$DIR/kit-version" "$DIR/README.md" "$DIR/upstream.lock"
+    "$LIB_DIR/common.sh" "$LIB_DIR/ru-ipv4.txt" "$DIR/versions" "$DIR/kit-version" "$DIR/README.md" "$DIR/upstream.lock"
 }
 snapshot_state() {  # snapshot_state <txn>: remember the current, self-consistent set
   local txn=$1 f
@@ -318,6 +327,7 @@ if [ "$bin_outdated" = 1 ] || [ "$FORCE" = 1 ]; then
     echo "warning: $BIN_DIR has no versions file; recording unknown versions"
   fi
   install -m 644 "$HERE/lib/common.sh" "$txn/new/common.sh"
+  install -m 644 "$HERE/geodata/ru-ipv4.txt" "$txn/new/ru-ipv4.txt"
   install -m 755 "$HERE/awg-client" "$txn/new/awg-client"
   install -m 755 "$HERE/awg-watchdog" "$txn/new/awg-watchdog"
   install -m 755 "$HERE/block-ping" "$txn/new/block-ping"
@@ -338,6 +348,7 @@ if [ "$bin_outdated" = 1 ] || [ "$FORCE" = 1 ]; then
     install -m 644 "$txn/new/versions" "$DIR/versions" || return 1
     install -m 644 "$txn/new/kit-version" "$DIR/kit-version" || return 1
     install -d -m 755 "$LIB_DIR" && install -m 644 "$txn/new/common.sh" "$LIB_DIR/common.sh" || return 1   # before awg-client
+    install -m 644 "$txn/new/ru-ipv4.txt" "$LIB_DIR/ru-ipv4.txt" || return 1
     install -m 755 "$txn/new/awg-client" /usr/local/bin/awg-client.new \
       && mv -f /usr/local/bin/awg-client.new /usr/local/bin/awg-client || return 1
     install -m 755 "$txn/new/awg-watchdog" /usr/local/bin/awg-watchdog || return 1
@@ -398,6 +409,7 @@ if [ "$replaced" = 1 ] && command -v systemctl >/dev/null 2>&1; then
 fi
 
 if [ "$replaced" = 1 ]; then
+  refresh_block_ru
   # keep the previous, self-consistent set (binaries and the metadata that describes them)
   mkdir -p /opt/amneziawg/prev
   if cp -p "$txn/files/"* /opt/amneziawg/prev/ 2>/dev/null; then

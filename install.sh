@@ -24,6 +24,7 @@ Run as root on a fresh server. See README.md.
   --protocol 1.0|1.5|2.0|3.1  AmneziaWG protocol version              default: 1.0 (menu 1/2/3/4 in a terminal)
   --no-service          write files only: no systemd, sysctl, firewall (for testing)
   --block-ping          also drop incoming ping on the uplink (runs block-ping on; see README)
+  --block-ru            refuse Russian addresses for all clients (runs awg-client block-ru on; see README)
   --allow-outdated      do not stop if this git checkout is behind upstream
   --upstream-head       build the newest amneziawg-go/-tools instead of the reviewed
                         commits in upstream.lock (unreviewed code, runs as root)
@@ -69,7 +70,7 @@ subnet_conflicts() {  # subnet_conflicts <a.b.c>: "error|warn <route>" per IPv4 
   done < <(ip -4 route show 2>/dev/null)
 }
 
-SUBNET=10.77.0; PORT=443; ENDPOINT=; WAN_IF=; BIN_DIR=; BUILD_ONLY=; FIRST=; PROTOCOL=; NO_SERVICE=0; ALLOW_OUTDATED=0; BLOCK_PING=0; UPSTREAM_HEAD=0
+SUBNET=10.77.0; PORT=443; ENDPOINT=; WAN_IF=; BIN_DIR=; BUILD_ONLY=; FIRST=; PROTOCOL=; NO_SERVICE=0; ALLOW_OUTDATED=0; BLOCK_PING=0; BLOCK_RU=0; UPSTREAM_HEAD=0
 ORIG_ARGS=("$@")
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -83,6 +84,7 @@ while [ $# -gt 0 ]; do
     --protocol) need_value "$@"; PROTOCOL=$2; shift 2 ;;
     --no-service) NO_SERVICE=1; shift ;;
     --block-ping) BLOCK_PING=1; shift ;;
+    --block-ru) BLOCK_RU=1; shift ;;
     --allow-outdated) ALLOW_OUTDATED=1; shift ;;
     --upstream-head) UPSTREAM_HEAD=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -281,6 +283,7 @@ install -m 755 "$BIN_DIR/amneziawg-go" "$BIN_DIR/awg" "$BIN_DIR/awg-quick" /usr/
 # the library first: awg-client sources it from here
 install -d -m 755 "$LIB_DIR"
 install -m 644 "$HERE/lib/common.sh" "$LIB_DIR/common.sh"
+install -m 644 "$HERE/geodata/ru-ipv4.txt" "$LIB_DIR/ru-ipv4.txt"   # used by awg-client block-ru
 install -m 755 "$HERE/awg-client" /usr/local/bin/awg-client
 install -m 755 "$HERE/block-ping" /usr/local/bin/block-ping
 
@@ -471,8 +474,17 @@ if [ "$BLOCK_PING" = 1 ] && [ "$NO_SERVICE" = 0 ]; then
   block-ping on --wan-if "$WAN_IF"
 fi
 
+exec 9>&-   # release the kit lock: awg-client takes it itself
+if [ "$BLOCK_RU" = 1 ]; then
+  if [ "$NO_SERVICE" = 0 ]; then
+    log "Refusing Russian addresses for all clients"
+    awg-client block-ru on
+  else
+    echo "warning: --block-ru is ignored with --no-service" >&2
+  fi
+fi
+
 if [ -n "$FIRST" ] && [ "$NO_SERVICE" = 0 ]; then
   log "Creating first client: $FIRST"
-  exec 9>&-   # release the kit lock: awg-client takes it itself
   awg-client add "$FIRST"
 fi
